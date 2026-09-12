@@ -32,10 +32,17 @@ pub enum DataKey {
     PendingUpgrade,
     /// Whitelisted assets for a user wallet
     UserAssets(Address),
-    /// Spend limit: (user, asset_code) → limit in stroops
-    SpendLimit(Address, String),
-    /// Daily spent: (user, asset_code) → (amount, day_timestamp)
-    DailySpent(Address, String),
+    /// Legacy spend limit: (user, asset_code) → limit in stroops.
+    ///
+    /// Superseded by [`DataKey::SpendLimit`], which keys by full asset
+    /// identity. Renamed but deliberately left at this position with this payload
+    /// shape so entries written by earlier versions still decode; nothing reads it
+    /// except `migrate_spend_limit`.
+    LegacySpendLimit(Address, String),
+    /// Legacy daily spent: (user, asset_code) → (amount, day_timestamp).
+    ///
+    /// Superseded by [`DataKey::DailySpent`]. See `LegacySpendLimit`.
+    LegacyDailySpent(Address, String),
     /// Ordered set of guardian addresses authorized to co-sign admin recovery.
     Guardians,
     /// M-of-N approvals required, and the ledger-count timelock delay
@@ -55,6 +62,20 @@ pub enum DataKey {
     /// move. Membership only — presence of the key means "allowed"; see
     /// `add_allowed_token`/`remove_allowed_token`/`is_token_allowed`.
     AllowedToken(Address),
+    /// Spend limit keyed by full asset identity: (user, code, issuer) →
+    /// limit in stroops.
+    ///
+    /// The issuer component is the fix for #82/#8: on Stellar an asset's identity
+    /// is its code *and* its issuer, so a code-only key lets a token that merely
+    /// shares a ticker spend against the real asset's budget. `None` is the
+    /// issuer slot for native XLM.
+    ///
+    /// Appended rather than placed beside `LegacySpendLimit` so the
+    /// discriminants of every key above stay put; see `GuardianMembership`.
+    SpendLimit(Address, String, Option<Address>),
+    /// Daily spent keyed by full asset identity: (user, code, issuer) →
+    /// (amount, day_timestamp). See `DataKey::SpendLimit`.
+    DailySpent(Address, String, Option<Address>),
 }
 
 /// `DailySpent` used to live in *temporary* storage while `SpendLimit` lives in
@@ -1172,19 +1193,26 @@ impl GlobeWallet {
     pub fn set_spend_limit(
         env: Env,
         user: Address,
-        asset_code: String,
+        asset: AssetInfo,
         limit: i128,
     ) -> Result<(), WalletError> {
         user.require_auth();
         if limit < 0 {
             return Err(WalletError::InvalidSpendLimit);
         }
+        // Key on the *registered* asset, not on the caller's argument. That is
+        // what makes two assets sharing a code but not an issuer two separate
+        // budgets (#82), and what makes "usdc" and "USDC" one budget rather
+        // than two, matching add_asset's case-insensitive duplicate check.
+        let registered = Self::resolve_registered_asset(&env, &user, &asset)?;
+        let code = registered.code.clone();
+        let issuer = registered.issuer.clone();
         // Retroactive check: reject if today's spend already exceeds the
         // new limit (unless the new limit is 0 = unlimited).
         if limit != 0 {
             let now = env.ledger().timestamp();
             let day = now / 86400;
-            let key = DataKey::DailySpent(user.clone(), asset_code.clone());
+            let key = DataKey::DailySpent(user.clone(), code.clone(), issuer.clone());
             let record: SpendRecord = env
                 .storage()
                 .persistent()
@@ -1196,28 +1224,30 @@ impl GlobeWallet {
             }
         }
         Self::bump_instance_ttl(&env);
-        env.storage().persistent().set(
-            &DataKey::SpendLimit(user.clone(), asset_code.clone()),
-            &limit,
-        );
-        env.storage().persistent().extend_ttl(
-            &DataKey::SpendLimit(user.clone(), asset_code.clone()),
-            PERSISTENT_TTL_THRESHOLD,
-            PERSISTENT_TTL_EXTEND_TO,
-        );
+        let key = DataKey::SpendLimit(user.clone(), code.clone(), issuer.clone());
+        env.storage().persistent().set(&key, &limit);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
         env.events().publish(
             (Symbol::new(&env, "spend_limit_set"),),
-            (user, asset_code, limit),
+            (user, code, issuer, limit),
         );
         Ok(())
     }
 
     /// Get the daily spend limit for a user/asset pair (0 = unlimited).
-    pub fn get_spend_limit(env: Env, user: Address, asset_code: String) -> i128 {
-        env.storage()
+    pub fn get_spend_limit(env: Env, user: Address, asset: AssetInfo) -> Result<i128, WalletError> {
+        let registered = Self::resolve_registered_asset(&env, &user, &asset)?;
+        Ok(env
+            .storage()
             .persistent()
-            .get(&DataKey::SpendLimit(user, asset_code))
-            .unwrap_or(0)
+            .get(&DataKey::SpendLimit(
+                user,
+                registered.code,
+                registered.issuer,
+            ))
+            .unwrap_or(0))
     }
 
     /// Record a spend and reject if it would exceed the daily limit.
@@ -1252,28 +1282,38 @@ impl GlobeWallet {
     pub fn record_spend(
         env: Env,
         user: Address,
-        asset_code: String,
+        asset: AssetInfo,
         amount: i128,
     ) -> Result<(), WalletError> {
         user.require_auth();
         if amount <= 0 {
             return Err(WalletError::InvalidSpendLimit);
         }
-        // A real spend is real wallet activity regardless of whether a
-        // limit happens to be configured for this asset — this is one of
-        // the most frequently-called functions in normal use, and exactly
-        // the kind of activity that should keep the contract's own
-        // instance storage from silently drifting toward archival (see
-        // `bump_instance_ttl`'s doc comment).
+        // A real spend is real wallet activity regardless of whether a limit
+        // happens to be configured for this asset — this is one of the most
+        // frequently-called functions in normal use, and exactly the kind of
+        // activity that should keep the contract's own instance storage from
+        // silently drifting toward archival (see bump_instance_ttl).
         Self::bump_instance_ttl(&env);
-        let limit = Self::get_spend_limit(env.clone(), user.clone(), asset_code.clone());
+        let registered = Self::resolve_registered_asset(&env, &user, &asset)?;
+        let code = registered.code.clone();
+        let issuer = registered.issuer.clone();
+        let limit: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SpendLimit(
+                user.clone(),
+                code.clone(),
+                issuer.clone(),
+            ))
+            .unwrap_or(0);
         if limit == 0 {
-            // No limit configured → always allow
+            // No limit configured — always allow.
             return Ok(());
         }
         let now = env.ledger().timestamp();
         let day = now / 86400;
-        let key = DataKey::DailySpent(user.clone(), asset_code.clone());
+        let key = DataKey::DailySpent(user.clone(), code.clone(), issuer.clone());
         let record: SpendRecord = env
             .storage()
             .persistent()
@@ -1296,7 +1336,7 @@ impl GlobeWallet {
         );
         env.events().publish(
             (Symbol::new(&env, "spend_recorded"),),
-            (user, asset_code, amount, new_spent, limit),
+            (user, code, issuer, amount, new_spent, limit),
         );
         Ok(())
     }
@@ -1400,7 +1440,7 @@ impl GlobeWallet {
         env: Env,
         user: Address,
         token_id: Address,
-        asset_code: String,
+        asset: AssetInfo,
         to: Address,
         amount: i128,
     ) -> Result<(), WalletError> {
@@ -1425,7 +1465,7 @@ impl GlobeWallet {
         //    a plain associated-function call (same host frame), so
         //    record_spend's existing reentrancy proof
         //    (docs/record-spend-reentrancy.md) is untouched by this wiring.
-        Self::record_spend(env.clone(), user.clone(), asset_code, amount)?;
+        Self::record_spend(env.clone(), user.clone(), asset, amount)?;
 
         let wrapper_id: Address = env
             .storage()
@@ -1489,8 +1529,33 @@ impl GlobeWallet {
         }
         for i in Self::MAX_ASSETS..len {
             let dropped = assets.get(i).unwrap();
-            env.storage().persistent().remove(&DataKey::SpendLimit(user.clone(), dropped.code.clone()));
-            env.storage().persistent().remove(&DataKey::DailySpent(user.clone(), dropped.code.clone()));
+            // Both key schemes: the legacy (user, code) pair that older
+            // versions wrote, and the identity-aware (user, code, issuer)
+            // pair this version writes. A limit stored under either must go
+            // with the asset it belonged to, or a re-registration of the same
+            // code would silently inherit the old budget.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::LegacySpendLimit(
+                    user.clone(),
+                    dropped.code.clone(),
+                ));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::LegacyDailySpent(
+                    user.clone(),
+                    dropped.code.clone(),
+                ));
+            env.storage().persistent().remove(&DataKey::SpendLimit(
+                user.clone(),
+                dropped.code.clone(),
+                dropped.issuer.clone(),
+            ));
+            env.storage().persistent().remove(&DataKey::DailySpent(
+                user.clone(),
+                dropped.code.clone(),
+                dropped.issuer.clone(),
+            ));
         }
         env.storage()
             .persistent()
@@ -1508,6 +1573,77 @@ impl GlobeWallet {
         Ok(removed)
     }
 
+    /// Moves a user's spend limit and daily-spend record off the legacy
+    /// (user, asset_code) keys and onto the asset-identity keys.
+    ///
+    /// legacy_code is the exact string the entry was originally written under.
+    /// It cannot be derived from the registry, and that is not an oversight:
+    /// the legacy key used whatever casing the caller happened to pass, which
+    /// is precisely the ambiguity this change removes, so only the operator
+    /// knows which string to look for. Passing a casing that was never used
+    /// simply moves nothing and returns 0.
+    ///
+    /// Returns the number of entries moved (0, 1 or 2).
+    ///
+    /// # Errors
+    /// * [WalletError::AssetNotFound] — asset is not registered for user.
+    pub fn migrate_spend_limit(
+        env: Env,
+        admin: Address,
+        user: Address,
+        legacy_code: String,
+        asset: AssetInfo,
+    ) -> Result<u32, WalletError> {
+        admin.require_auth();
+        user.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let registered = Self::resolve_registered_asset(&env, &user, &asset)?;
+        Self::bump_instance_ttl(&env);
+
+        let mut moved: u32 = 0;
+
+        let old_limit_key = DataKey::LegacySpendLimit(user.clone(), legacy_code.clone());
+        let old_limit: Option<i128> = env.storage().persistent().get(&old_limit_key);
+        if let Some(limit) = old_limit {
+            let new_key = DataKey::SpendLimit(
+                user.clone(),
+                registered.code.clone(),
+                registered.issuer.clone(),
+            );
+            env.storage().persistent().set(&new_key, &limit);
+            env.storage()
+                .persistent()
+                .extend_ttl(&new_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
+            env.storage().persistent().remove(&old_limit_key);
+            moved += 1;
+        }
+
+        let old_daily_key = DataKey::LegacyDailySpent(user.clone(), legacy_code);
+        let old_daily: Option<SpendRecord> = env.storage().persistent().get(&old_daily_key);
+        if let Some(record) = old_daily {
+            let new_key = DataKey::DailySpent(
+                user.clone(),
+                registered.code.clone(),
+                registered.issuer.clone(),
+            );
+            env.storage().persistent().set(&new_key, &record);
+            env.storage().persistent().extend_ttl(
+                &new_key,
+                DAILY_SPENT_TTL_THRESHOLD,
+                DAILY_SPENT_TTL_EXTEND_TO,
+            );
+            env.storage().persistent().remove(&old_daily_key);
+            moved += 1;
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "spend_limit_migrated"),),
+            (user, registered.code, registered.issuer, moved),
+        );
+
+        Ok(moved)
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// Compare two asset codes for equality, case-insensitively (ASCII
@@ -1520,6 +1656,40 @@ impl GlobeWallet {
     /// allows to be newly registered, but could in principle already exist
     /// in storage from before this validation was added) fall back to exact
     /// `String` equality rather than risking a buffer-size mismatch.
+    /// Resolves an asset identity against a user's registered assets.
+    ///
+    /// Returns the *registered* entry rather than the caller's argument, so
+    /// storage is keyed on the canonical value. add_asset treats codes as
+    /// equal case-insensitively, so "usdc" and "USDC" have to resolve to the
+    /// same entry, and therefore the same budget, rather than two.
+    ///
+    /// Issuers must match exactly: that is the point of #82, since a token
+    /// sharing a ticker with a real asset is a different asset.
+    ///
+    /// # Errors
+    /// * [WalletError::AssetNotFound] — no registered asset for user matches
+    ///   this code and issuer.
+    fn resolve_registered_asset(
+        env: &Env,
+        user: &Address,
+        asset: &AssetInfo,
+    ) -> Result<AssetInfo, WalletError> {
+        let assets: Vec<AssetInfo> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UserAssets(user.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        for i in 0..assets.len() {
+            let candidate = assets.get(i).unwrap();
+            if Self::codes_match_case_insensitive(&candidate.code, &asset.code)
+                && candidate.issuer == asset.issuer
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(WalletError::AssetNotFound)
+    }
+
     fn codes_match_case_insensitive(a: &String, b: &String) -> bool {
         if a.len() != b.len() {
             return false;
@@ -1789,7 +1959,8 @@ mod tests {
     fn test_spend_limit_set_and_get() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         assert_eq!(client.get_spend_limit(&user, &code), 1_000_000);
     }
@@ -1798,7 +1969,8 @@ mod tests {
     fn test_record_spend_within_limit() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         client.record_spend(&user, &code, &500_000_i128);
         client.record_spend(&user, &code, &499_999_i128);
@@ -1808,7 +1980,8 @@ mod tests {
     fn test_record_spend_exceeds_limit_fails() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         client.record_spend(&user, &code, &999_999_i128);
         assert_eq!(
@@ -1821,7 +1994,8 @@ mod tests {
     fn test_record_spend_negative_amount_fails() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         assert_eq!(
             client.try_record_spend(&user, &code, &(-1_i128)),
@@ -1833,7 +2007,8 @@ mod tests {
     fn test_record_spend_zero_amount_fails() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         assert_eq!(
             client.try_record_spend(&user, &code, &0_i128),
@@ -1848,7 +2023,8 @@ mod tests {
         // before the limit comparison.
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         client.record_spend(&user, &code, &900_000_i128);
 
@@ -1877,7 +2053,8 @@ mod tests {
         // the configured limit was supposed to allow for the day.
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         client.record_spend(&user, &code, &900_000_i128);
 
@@ -1901,7 +2078,8 @@ mod tests {
     fn test_record_spend_overflow_does_not_poison_later_calls() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &i128::MAX);
 
         client.record_spend(&user, &code, &1_i128);
@@ -1918,7 +2096,8 @@ mod tests {
     fn test_no_limit_allows_any_spend() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         // No set_spend_limit call → unlimited
         client.record_spend(&user, &code, &i128::MAX);
     }
@@ -1929,7 +2108,8 @@ mod tests {
     fn test_raise_spend_then_lower_limit() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
 
         // 1. Set a high limit
         client.set_spend_limit(&user, &code, &1_000_000_i128);
@@ -1979,7 +2159,8 @@ mod tests {
         // spend counter before the real 86_400s day window elapses.
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
         client.record_spend(&user, &code, &900_000_i128);
 
@@ -2073,6 +2254,172 @@ mod tests {
         );
     }
 
+
+    // ── Issue #82: spend budgets are keyed by asset identity, not code ───────
+
+    /// The headline case from #82. Two assets that share a ticker but not an
+    /// issuer are different assets on Stellar, so they must have different
+    /// budgets. Before this fix both landed in one (user, "USDC") bucket.
+    #[test]
+    fn test_same_code_different_issuer_get_independent_budgets() {
+        let (env, cid, _admin, client) = setup();
+        let user = Address::generate(&env);
+        let real = AssetInfo {
+            code: String::from_str(&env, "USDC"),
+            issuer: Some(Address::generate(&env)),
+        };
+        let scam = AssetInfo {
+            code: String::from_str(&env, "USDC"),
+            issuer: Some(Address::generate(&env)),
+        };
+
+        // add_asset treats the code as the sole identity, so it cannot express
+        // two same-code assets in one wallet. Write the registry directly:
+        // what is under test is that the *storage* layer now keys on identity
+        // rather than on the code string, which is what #82 is about.
+        env.as_contract(&cid, || {
+            let mut assets: Vec<AssetInfo> = Vec::new(&env);
+            assets.push_back(real.clone());
+            assets.push_back(scam.clone());
+            env.storage()
+                .persistent()
+                .set(&DataKey::UserAssets(user.clone()), &assets);
+        });
+
+        client.set_spend_limit(&user, &real, &1_000_i128);
+
+        // The scam token has no limit of its own, so this spend is allowed and
+        // must not consume any of the real asset's budget.
+        client.record_spend(&user, &scam, &900_i128);
+
+        // The real asset still has its full budget. Sharing one bucket, the
+        // 900 above would have left only 100 and this would fail.
+        client.record_spend(&user, &real, &1_000_i128);
+
+        assert_eq!(client.get_spend_limit(&user, &real), 1_000);
+        assert_eq!(client.get_spend_limit(&user, &scam), 0);
+    }
+
+    /// Issue #88: an asset that was never registered for this user has no
+    /// budget to spend against, so every entry point refuses it rather than
+    /// silently writing to a bucket no registry entry owns.
+    #[test]
+    fn test_spend_entry_points_reject_unregistered_asset() {
+        let (env, _cid, _admin, client) = setup();
+        let user = Address::generate(&env);
+        let unregistered = usdc(&env);
+
+        assert_eq!(
+            client.try_set_spend_limit(&user, &unregistered, &1_000_i128),
+            Err(Ok(WalletError::AssetNotFound))
+        );
+        assert_eq!(
+            client.try_record_spend(&user, &unregistered, &1_i128),
+            Err(Ok(WalletError::AssetNotFound))
+        );
+        assert_eq!(
+            client.try_get_spend_limit(&user, &unregistered),
+            Err(Ok(WalletError::AssetNotFound))
+        );
+    }
+
+    /// add_asset treats codes as equal case-insensitively, so a lookup in a
+    /// different casing has to resolve to the same registered entry and
+    /// therefore the same budget, rather than quietly opening a second one.
+    #[test]
+    fn test_case_variant_code_resolves_to_the_registered_budget() {
+        let (env, _cid, _admin, client) = setup();
+        let user = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let registered = AssetInfo {
+            code: String::from_str(&env, "USDC"),
+            issuer: Some(issuer.clone()),
+        };
+        client.add_asset(&user, &registered);
+        client.set_spend_limit(&user, &registered, &1_000_i128);
+
+        let lower = AssetInfo {
+            code: String::from_str(&env, "usdc"),
+            issuer: Some(issuer),
+        };
+        assert_eq!(client.get_spend_limit(&user, &lower), 1_000);
+
+        client.record_spend(&user, &lower, &1_000_i128);
+        assert_eq!(
+            client.try_record_spend(&user, &registered, &1_i128),
+            Err(Ok(WalletError::SpendLimitExceeded))
+        );
+    }
+
+    /// The Definition of done's migration bullet: limits already persisted
+    /// under the old (user, code) key have to be recoverable.
+    #[test]
+    fn test_migrate_spend_limit_moves_legacy_entries() {
+        let (env, cid, admin, client) = setup();
+        let user = Address::generate(&env);
+        let asset = AssetInfo {
+            code: String::from_str(&env, "USDC"),
+            issuer: Some(Address::generate(&env)),
+        };
+        client.add_asset(&user, &asset);
+
+        // The pre-fix keys, written the way older versions wrote them.
+        env.as_contract(&cid, || {
+            env.storage().persistent().set(
+                &DataKey::LegacySpendLimit(user.clone(), String::from_str(&env, "USDC")),
+                &1_000_i128,
+            );
+            env.storage().persistent().set(
+                &DataKey::LegacyDailySpent(user.clone(), String::from_str(&env, "USDC")),
+                &SpendRecord {
+                    amount: 250,
+                    day: 0,
+                },
+            );
+        });
+
+        // Nothing on the identity-aware key yet.
+        assert_eq!(client.get_spend_limit(&user, &asset), 0);
+
+        let moved =
+            client.migrate_spend_limit(&admin, &user, &String::from_str(&env, "USDC"), &asset);
+        assert_eq!(moved, 2);
+
+        assert_eq!(client.get_spend_limit(&user, &asset), 1_000);
+
+        env.as_contract(&cid, || {
+            assert!(!env.storage().persistent().has(&DataKey::LegacySpendLimit(
+                user.clone(),
+                String::from_str(&env, "USDC")
+            )));
+            assert!(!env.storage().persistent().has(&DataKey::LegacyDailySpent(
+                user.clone(),
+                String::from_str(&env, "USDC")
+            )));
+            let record: Option<SpendRecord> = env.storage().persistent().get(&DataKey::DailySpent(
+                user.clone(),
+                String::from_str(&env, "USDC"),
+                asset.issuer.clone(),
+            ));
+            assert_eq!(record.unwrap().amount, 250);
+        });
+    }
+
+    /// A migration run against a key that was never written moves nothing and
+    /// says so, rather than reporting success it did not achieve.
+    #[test]
+    fn test_migrate_spend_limit_is_a_no_op_when_nothing_was_written() {
+        let (env, _cid, admin, client) = setup();
+        let user = Address::generate(&env);
+        let asset = xlm(&env);
+        client.add_asset(&user, &asset);
+
+        assert_eq!(
+            client.migrate_spend_limit(&admin, &user, &String::from_str(&env, "XLM"), &asset),
+            0
+        );
+    }
+
     #[test]
     fn test_migrate_user_assets_trims_excess() {
         let (env, cid, admin, client) = setup();
@@ -2086,32 +2433,77 @@ mod tests {
             env.storage()
                 .persistent()
                 .set(&DataKey::UserAssets(user.clone()), &assets);
-                
-            // Set up some spend limits and daily spent records for all assets
+
+            // Seed spend state under BOTH key schemes for every asset: the
+            // legacy (user, code) pair older versions wrote, and the
+            // identity-aware (user, code, issuer) pair this version writes.
+            // Cleanup has to cover both, or a dropped asset's budget survives
+            // and is silently inherited by a later re-registration of the
+            // same code.
             for i in 0..GlobeWallet::MAX_ASSETS + 10 {
                 let code = String::from_str(&env, &std::format!("ASSET{}", i));
-                env.storage().persistent().set(&DataKey::SpendLimit(user.clone(), code.clone()), &1000_i128);
-                env.storage().persistent().set(&DataKey::DailySpent(user.clone(), code.clone()), &SpendRecord { amount: 500, day: 0 });
+                env.storage().persistent().set(
+                    &DataKey::LegacySpendLimit(user.clone(), code.clone()),
+                    &1000_i128,
+                );
+                env.storage().persistent().set(
+                    &DataKey::LegacyDailySpent(user.clone(), code.clone()),
+                    &SpendRecord {
+                        amount: 500,
+                        day: 0,
+                    },
+                );
+                env.storage().persistent().set(
+                    &DataKey::SpendLimit(user.clone(), code.clone(), None),
+                    &1000_i128,
+                );
+                env.storage().persistent().set(
+                    &DataKey::DailySpent(user.clone(), code.clone(), None),
+                    &SpendRecord { amount: 500, day: 0 },
+                );
             }
         });
         let removed = client.migrate_user_assets(&admin, &user);
         assert_eq!(removed, 10);
-        let assets = client.get_assets(&user);
-        assert_eq!(assets.len(), GlobeWallet::MAX_ASSETS as u32);
-        
+        let kept = client.get_assets(&user);
+        assert_eq!(kept.len(), GlobeWallet::MAX_ASSETS as u32);
+
         env.as_contract(&cid, || {
-            // Verify that dropped assets' storage keys are removed
+            // Dropped assets: both key schemes cleaned up.
             for i in GlobeWallet::MAX_ASSETS..GlobeWallet::MAX_ASSETS + 10 {
                 let code = String::from_str(&env, &std::format!("ASSET{}", i));
-                assert!(!env.storage().persistent().has(&DataKey::SpendLimit(user.clone(), code.clone())));
-                assert!(!env.storage().persistent().has(&DataKey::DailySpent(user.clone(), code.clone())));
+                assert!(!env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::LegacySpendLimit(user.clone(), code.clone())));
+                assert!(!env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::LegacyDailySpent(user.clone(), code.clone())));
+                assert!(!env.storage().persistent().has(&DataKey::SpendLimit(
+                    user.clone(),
+                    code.clone(),
+                    None
+                )));
+                assert!(!env.storage().persistent().has(&DataKey::DailySpent(
+                    user.clone(),
+                    code.clone(),
+                    None
+                )));
             }
-            
-            // Verify that kept assets' storage keys are intact
+
+            // Kept assets: storage intact under both schemes.
             for i in 0..GlobeWallet::MAX_ASSETS {
                 let code = String::from_str(&env, &std::format!("ASSET{}", i));
-                assert!(env.storage().persistent().has(&DataKey::SpendLimit(user.clone(), code.clone())));
-                assert!(env.storage().persistent().has(&DataKey::DailySpent(user.clone(), code.clone())));
+                assert!(env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::LegacySpendLimit(user.clone(), code.clone())));
+                assert!(env.storage().persistent().has(&DataKey::SpendLimit(
+                    user.clone(),
+                    code.clone(),
+                    None
+                )));
             }
         });
     }
@@ -3072,7 +3464,8 @@ mod tests {
     fn test_record_spend_boundary_last_second_of_day_accumulates() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_i128);
 
         // Set timestamp to the very last second of day 1 (day 0 bucket ends at 86399)
@@ -3095,7 +3488,8 @@ mod tests {
     fn test_record_spend_boundary_first_second_of_new_day_resets() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_i128);
 
         // Spend 900 in bucket 0
@@ -3114,7 +3508,8 @@ mod tests {
     fn test_record_spend_exact_day_boundary() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &500_i128);
 
         let n: u64 = 5;
@@ -3141,7 +3536,8 @@ mod tests {
     fn test_record_spend_bucket_is_integer_division() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &100_i128);
 
         // All three timestamps below belong to bucket 1 (86400..=172799)
@@ -3179,7 +3575,8 @@ mod tests {
     fn test_record_spend_boundary_drift_awareness() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_i128);
 
         // Two validator-derived timestamps 2 seconds apart straddling midnight
@@ -3254,7 +3651,8 @@ mod tests {
     fn test_spend_limit_ttl_extension_after_long_idle_period() {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         client.set_spend_limit(&user, &code, &1_000_000_i128);
 
         // Jump well past default persistent-entry TTL.
@@ -3292,7 +3690,8 @@ mod tests {
         let token_admin = Address::generate(&env);
         let user = Address::generate(&env);
         let to = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         let (token_id, token_admin_client, token) = create_real_token(&env, &token_admin);
         token_admin_client.mint(&user, &1_000);
 
@@ -3314,7 +3713,8 @@ mod tests {
         let (env, _wallet_id, _admin, client, _wrapper_client) = setup_wiring();
         let user = Address::generate(&env);
         let to = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         let token_admin = Address::generate(&env);
         let (token_id, _token_admin_client, _token) = create_real_token(&env, &token_admin);
         // Deliberately NOT allowlisted.
@@ -3330,7 +3730,8 @@ mod tests {
         let (env, _cid, admin, client) = setup();
         let user = Address::generate(&env);
         let to = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         let token_admin = Address::generate(&env);
         let (token_id, _token_admin_client, _token) = create_real_token(&env, &token_admin);
         client.add_allowed_token(&admin, &token_id);
@@ -3351,7 +3752,8 @@ mod tests {
         let token_admin = Address::generate(&env);
         let user = Address::generate(&env);
         let to = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
         let (token_id, token_admin_client, token) = create_real_token(&env, &token_admin);
         token_admin_client.mint(&user, &1_000);
 
@@ -3429,10 +3831,10 @@ mod tests {
 
     #[contractimpl]
     impl MaliciousToken {
-        pub fn init(env: Env, wallet_id: Address, victim: Address, asset_code: String) {
+        pub fn init(env: Env, wallet_id: Address, victim: Address, asset: AssetInfo) {
             env.storage().instance().set(&Symbol::new(&env, "wallet"), &wallet_id);
             env.storage().instance().set(&Symbol::new(&env, "victim"), &victim);
-            env.storage().instance().set(&Symbol::new(&env, "code"), &asset_code);
+            env.storage().instance().set(&Symbol::new(&env, "asset"), &asset);
         }
 
         /// Matches the standard token interface's `transfer` signature so
@@ -3440,7 +3842,11 @@ mod tests {
         pub fn transfer(env: Env, _from: Address, _to: Address, amount: i128) {
             let wallet_id: Address = env.storage().instance().get(&Symbol::new(&env, "wallet")).unwrap();
             let victim: Address = env.storage().instance().get(&Symbol::new(&env, "victim")).unwrap();
-            let code: String = env.storage().instance().get(&Symbol::new(&env, "code")).unwrap();
+            let asset: AssetInfo = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "asset"))
+                .unwrap();
             // Attempt the exact reentrant callback issue #92 describes: a
             // second record_spend for the same (victim, asset_code) pair,
             // from inside the token's own transfer, before the outer
@@ -3449,7 +3855,7 @@ mod tests {
             // must reject this because GlobeWallet's frame (the root of this
             // whole call chain) is still active on the stack.
             let victim_client = GlobeWalletClient::new(&env, &wallet_id);
-            victim_client.record_spend(&victim, &code, &amount);
+            victim_client.record_spend(&victim, &asset, &amount);
             // If we ever get here, the reentrant call above did NOT panic —
             // i.e. reentry protection failed to hold. Nothing further to do;
             // the test asserts on the resulting DailySpent state instead of
@@ -3467,7 +3873,8 @@ mod tests {
 
         let user = Address::generate(&env);
         let to = Address::generate(&env);
-        let code = String::from_str(&env, "XLM");
+        let code = xlm(&env);
+        client.add_asset(&user, &code);
 
         let evil_id = env.register_contract(None, MaliciousToken);
         let evil_client = MaliciousTokenClient::new(&env, &evil_id);
@@ -3494,7 +3901,11 @@ mod tests {
         // must be no DailySpent entry at all, proving neither the intended
         // spend nor a reentrant double-spend was left committed.
         env.as_contract(&wallet_id, || {
-            let key = DataKey::DailySpent(user.clone(), code.clone());
+            let key = DataKey::DailySpent(
+                user.clone(),
+                code.code.clone(),
+                code.issuer.clone(),
+            );
             let record: Option<SpendRecord> = env.storage().persistent().get(&key);
             assert!(
                 record.is_none(),
