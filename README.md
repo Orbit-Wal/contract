@@ -106,7 +106,8 @@ on behalf of users within a session allowance.
 | Contract | Topic | Data |
 |---|---|---|
 | globe-wallet | `initialized` | admin |
-| globe-wallet | `admin_transferred` | (old, new) |
+| globe-wallet | `admin_transferred` | (old, new) — emitted by both `accept_admin` and `execute_recovery` |
+| globe-wallet | `recovery_completed` | `RecoveryCompletedEvent { old_admin, new_admin, approving_guardians, threshold, ready_at, executed_at }` — only from `execute_recovery`; alert on this to separate guardian recovery from a routine admin transfer (#91) |
 | globe-wallet | `asset_added` | (user, asset_code) |
 | globe-wallet | `asset_removed` | (user, asset_code) |
 | globe-wallet | `spend_limit_set` | (user, asset_code, limit) |
